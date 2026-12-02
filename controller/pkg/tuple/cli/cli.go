@@ -330,6 +330,19 @@ func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 			if err != nil {
 				return err
 			}
+			cmCreated, dsCreated, winChanges, winErr := tuple.EnsureWindowsBGPResources(ctx, writer, cl, winOpts, report.EffectiveMTU)
+			if winErr != nil {
+				return winErr
+			}
+			if cmCreated {
+				report.WindowsConfigPatched = true
+			}
+			if dsCreated {
+				report.WindowsDaemonPatched = true
+			}
+			if len(winChanges) > 0 {
+				report.Changes = append(report.Changes, winChanges...)
+			}
 			if report.EffectiveMTU >= 1280 && restCfg != nil {
 				clamped, vethChanges := clampCalicoNodeVeths(ctx, cl, restCfg, report.EffectiveMTU, *dryRun)
 				report.VethsClamped += clamped

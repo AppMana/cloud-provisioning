@@ -704,3 +704,112 @@ func TestEvaluate_TailscaleAndRemoteManagementSafeguards(t *testing.T) {
 		t.Fatalf("expected endpoint-candidates to pass cleanly when tunnel.endpoints=all is explicitly set, got: %+v", gotOK["endpoint-candidates"])
 	}
 }
+
+func TestReconcileCalicoIPv6AutodetectionAndEnsureWindowsBGPResources(t *testing.T) {
+	ctx := context.Background()
+	node1 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "site-1",
+			Annotations: map[string]string{
+				"projectcalico.org/IPv4Address": "10.10.0.10/24",
+				"projectcalico.org/IPv6Address": "fd00:10:10:0:aaaa:bbbb:cccc:dddd/64",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: "10.10.0.10"},
+				{Type: corev1.NodeInternalIP, Address: "fd00:10:10::1"},
+			},
+		},
+	}
+	calicoDS := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "calico-node", Namespace: "kube-system"},
+		Spec: appsv1.DaemonSetSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{
+							Name: "install-cni",
+							Env: []corev1.EnvVar{
+								{Name: "CNI_NETWORK_CONFIG", Value: `{"plugins":[{"type":"calico","mtu": 1450}]}`},
+							},
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name: "calico-node",
+							Env: []corev1.EnvVar{
+								{Name: "IP_AUTODETECTION_METHOD", Value: "cidr=10.10.0.0/24"},
+								{Name: "IP6_AUTODETECTION_METHOD", Value: "cidr=fd00:10:10::/64"},
+								{Name: "FELIX_IPINIPMTU", Value: "1450"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	dnsSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-dns", Namespace: "kube-system"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.10"},
+	}
+	kubeEP := &corev1.Endpoints{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default"},
+		Subsets: []corev1.EndpointSubset{
+			{
+				Addresses: []corev1.EndpointAddress{{IP: "10.10.0.10"}},
+				Ports:     []corev1.EndpointPort{{Port: 6443}},
+			},
+		},
+	}
+
+	sc := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(sc)
+	for _, kind := range []string{"IPPool", "BlockAffinity", "IPAMBlock", "BGPPeer", "BGPConfiguration", "IPAMConfig"} {
+		gvk := schema.GroupVersionKind{Group: "crd.projectcalico.org", Version: "v1", Kind: kind}
+		sc.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		sc.AddKnownTypeWithName(gvk.GroupVersion().WithKind(kind+"List"), &unstructured.UnstructuredList{})
+	}
+	cl := fake.NewClientBuilder().WithScheme(sc).WithObjects(node1, calicoDS, dnsSvc, kubeEP).Build()
+
+	report, err := ReconcileCalicoSite(ctx, cl, cl, 1420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updatedNode corev1.Node
+	if err := cl.Get(ctx, types.NamespacedName{Name: "site-1"}, &updatedNode); err != nil {
+		t.Fatal(err)
+	}
+	if got := updatedNode.Annotations["projectcalico.org/IPv6Address"]; got != "fd00:10:10::1/128" {
+		t.Fatalf("expected repaired projectcalico.org/IPv6Address fd00:10:10::1/128, got %q", got)
+	}
+	var updatedDS appsv1.DaemonSet
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "calico-node"}, &updatedDS); err != nil {
+		t.Fatal(err)
+	}
+	var gotIP6Method string
+	for _, env := range updatedDS.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "IP6_AUTODETECTION_METHOD" {
+			gotIP6Method = env.Value
+		}
+	}
+	if gotIP6Method != "cidr=fd00:10:10::/120" {
+		t.Fatalf("expected narrowed IP6_AUTODETECTION_METHOD cidr=fd00:10:10::/120, got %q", gotIP6Method)
+	}
+
+	cmCreated, dsCreated, changes, err := EnsureWindowsBGPResources(ctx, cl, cl, WindowsBGPOptions{}, report.EffectiveMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cmCreated || !dsCreated || len(changes) != 2 {
+		t.Fatalf("expected both Windows BGP ConfigMap and DaemonSet created, got cm=%v ds=%v changes=%v", cmCreated, dsCreated, changes)
+	}
+	var winCM corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: WindowsConfigMapName}, &winCM); err != nil {
+		t.Fatal(err)
+	}
+	if winCM.Data["CNI_MTU"] != "1420" || winCM.Data["IP6_AUTODETECTION_METHOD"] != "cidr=fd00:10:10::/120" {
+		t.Fatalf("unexpected Windows ConfigMap data: %+v", winCM.Data)
+	}
+}
+

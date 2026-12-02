@@ -46,7 +46,7 @@ require (
 )
 
 require (
-	github.com/appmana/labcontainers v0.2.0-alpha.2.0.20261026204009-f112934f2498
+	github.com/appmana/labcontainers v0.2.0-alpha.2.0.20261108033723-301fc7c324dc
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.19.2 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.2 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.2 // indirect

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -357,6 +358,16 @@ func ReconcileCalicoSite(ctx context.Context, c client.Client, r client.Reader, 
 		}
 		if effMTU >= 1280 {
 			report.EffectiveMTU = effMTU
+		}
+		autoDSChanged, autoNodeChanges, autoErr := reconcileCalicoIPv6Autodetection(ctx, c, r, patched)
+		if autoErr != nil {
+			return nil, autoErr
+		}
+		if autoDSChanged {
+			changed = true
+		}
+		if len(autoNodeChanges) > 0 {
+			changes = append(changes, autoNodeChanges...)
 		}
 		exclChanged := false
 		if !excludes(&patched.Spec.Template.Spec, cniReqs) {
@@ -751,4 +762,100 @@ func (e *Excluder) ensureCalicoAlignment(ctx context.Context, ds *appsv1.DaemonS
 		}
 	}
 	return nil
+}
+
+// reconcileCalicoIPv6Autodetection inspects site Nodes and kube-system/calico-node
+// to detect when a /64 IP6_AUTODETECTION_METHOD CIDR caused Calico to pick a SLAAC
+// or secondary VIP address (e.g. ::240) instead of each node's /128 VIP in /120,
+// narrows IP6_AUTODETECTION_METHOD to /120 when all site node IPv6 InternalIPs
+// reside in that /120, and updates stale projectcalico.org/IPv6Address annotations.
+func reconcileCalicoIPv6Autodetection(ctx context.Context, c client.Client, r client.Reader, ds *appsv1.DaemonSet) (bool, []string, error) {
+	if ds == nil || r == nil {
+		return false, nil, nil
+	}
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes); err != nil {
+		return false, nil, nil
+	}
+	var hasMismatch bool
+	var internalV6s []netip.Addr
+	var changes []string
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if n.Labels[platform.RoleLabel] == platform.RoleValue {
+			continue
+		}
+		var v6Internal netip.Addr
+		for _, a := range n.Status.Addresses {
+			if a.Type != corev1.NodeInternalIP {
+				continue
+			}
+			if ip, err := netip.ParseAddr(strings.TrimSpace(a.Address)); err == nil && ip.Is6() {
+				v6Internal = ip
+				break
+			}
+		}
+		if !v6Internal.IsValid() {
+			continue
+		}
+		internalV6s = append(internalV6s, v6Internal)
+		raw6 := strings.TrimSpace(n.Annotations["projectcalico.org/IPv6Address"])
+		if raw6 == "" {
+			continue
+		}
+		addrPart := strings.SplitN(raw6, "/", 2)[0]
+		if addrPart != v6Internal.String() {
+			hasMismatch = true
+			desiredAnno := v6Internal.String() + "/128"
+			if c != nil {
+				patchedNode := n.DeepCopy()
+				if patchedNode.Annotations == nil {
+					patchedNode.Annotations = map[string]string{}
+				}
+				patchedNode.Annotations["projectcalico.org/IPv6Address"] = desiredAnno
+				if err := c.Patch(ctx, patchedNode, client.MergeFromWithOptions(n, client.MergeFromWithOptimisticLock{})); err != nil {
+					return false, nil, fmt.Errorf("patching node %s projectcalico.org/IPv6Address: %w", n.Name, err)
+				}
+			}
+			changes = append(changes, fmt.Sprintf("node %s projectcalico.org/IPv6Address %q -> %q", n.Name, raw6, desiredAnno))
+		}
+	}
+
+	var dsChanged bool
+	if hasMismatch && len(internalV6s) > 0 {
+		for i := range ds.Spec.Template.Spec.Containers {
+			container := &ds.Spec.Template.Spec.Containers[i]
+			if container.Name != calicoAgent {
+				continue
+			}
+			for j := range container.Env {
+				if container.Env[j].Name != "IP6_AUTODETECTION_METHOD" {
+					continue
+				}
+				rawMethod := strings.TrimSpace(container.Env[j].Value)
+				if !strings.HasPrefix(rawMethod, "cidr=") || strings.Contains(rawMethod, ",") {
+					continue
+				}
+				pfx, err := netip.ParsePrefix(strings.TrimSpace(strings.TrimPrefix(rawMethod, "cidr=")))
+				if err != nil || !pfx.Addr().Is6() || pfx.Bits() >= 120 {
+					continue
+				}
+				narrowPfx := netip.PrefixFrom(pfx.Masked().Addr(), 120)
+				allFit := true
+				for _, ip := range internalV6s {
+					if !narrowPfx.Contains(ip) {
+						allFit = false
+						break
+					}
+				}
+				if allFit {
+					newMethod := "cidr=" + narrowPfx.String()
+					container.Env[j].Value = newMethod
+					dsChanged = true
+					changes = append(changes, fmt.Sprintf("calico-node IP6_AUTODETECTION_METHOD %q -> %q", rawMethod, newMethod))
+				}
+			}
+		}
+	}
+	return dsChanged, changes, nil
 }

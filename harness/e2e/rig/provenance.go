@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const LabcontainersRevision = "f112934f2498dfc0ebf1bc28a00fb5cc449bbe19"
+const LabcontainersRevision = "301fc7c324dc25d50e35e7c7cf3003a6b7768613"
 
 func matchesLabcontainers(info *debug.BuildInfo) bool {
 	const module = "github.com/appmana/labcontainers"

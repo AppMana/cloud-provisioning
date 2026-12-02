@@ -21,6 +21,7 @@ var productEC2 = []string{
 // changes a deployment's documentation asks for.
 var operatorEC2 = map[string][]string{
 	"authorize-security-group-ingress": {"aws/bootstrap.py", "aws/native_access.py"},
+	"revoke-security-group-ingress":    {"aws/cleanup.py"},
 	// The new VPC's default route to its internet gateway.
 	"create-route": {"aws/bootstrap.py"},
 }

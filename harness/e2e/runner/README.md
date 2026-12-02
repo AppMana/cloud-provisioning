@@ -203,7 +203,7 @@ destroy the previous inner lab first.
 
 ## Match the wrapper to the pinned SDK
 
-The SDK currently pins upstream commit `f112934f2498dfc0ebf1bc28a00fb5cc449bbe19`
+The SDK currently pins upstream commit `301fc7c324dc25d50e35e7c7cf3003a6b7768613`
 in both Go modules. Build the guest helper and
 launcher from that same clean checkout:
 
